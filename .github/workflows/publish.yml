@@ -1,0 +1,159 @@
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Approved commit on protected main
+        required: true
+        type: string
+      pr:
+        description: Merged pull request number
+        required: true
+        type: string
+      run:
+        description: Verified pull request CI run ID
+        required: true
+        type: string
+      wheel_artifact:
+        description: Wheel artifact ID
+        required: true
+        type: string
+      wheel_digest:
+        description: SHA-256 of the approved wheel
+        required: true
+        type: string
+      sdist_artifact:
+        description: Source distribution artifact ID
+        required: true
+        type: string
+      sdist_digest:
+        description: SHA-256 of the approved source archive
+        required: true
+        type: string
+      version:
+        description: Approved stable version
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: pypi-publisher
+  cancel-in-progress: false
+
+env:
+  RELEASE_INPUTS: ${{ toJSON(inputs) }}
+  RELEASE_ENABLED: ${{ vars.RELEASE_ENABLED }}
+  RELEASE_ACTOR_ID: ${{ vars.RELEASE_ACTOR_ID }}
+  RELEASE_APPROVER_ID: ${{ vars.RELEASE_APPROVER_ID }}
+
+jobs:
+  verify:
+    if: github.repository_id == '1503272960' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 && vars.RELEASE_ENABLED == 'true' && github.actor_id == vars.RELEASE_ACTOR_ID
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/release/
+            /.github/workflows/publish.yml
+            /.github/workflows/test-publisher.yml
+          sparse-checkout-cone-mode: false
+      - run: python3 -I -S -B .github/release/policy_checks.py
+      - name: Require a fresh grant for the exact merged tree and both artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -S -B .github/release/pypi.py authorize
+      - name: Download the immutable wheel artifact without extracting it
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run }}
+          artifact-ids: ${{ inputs.wheel_artifact }}
+          path: ${{ runner.temp }}/pypi-wheel
+          merge-multiple: true
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download the immutable sdist artifact without extracting it
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run }}
+          artifact-ids: ${{ inputs.sdist_artifact }}
+          path: ${{ runner.temp }}/pypi-sdist
+          merge-multiple: true
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Inspect both package formats and verify any already published files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -S -B .github/release/pypi.py inspect
+
+  publish:
+    needs: verify
+    environment: pypi
+    if: github.repository_id == '1503272960' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 && vars.RELEASE_ENABLED == 'true' && github.actor_id == vars.RELEASE_ACTOR_ID
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      statuses: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/release/
+            /.github/workflows/publish.yml
+            /.github/workflows/test-publisher.yml
+          sparse-checkout-cone-mode: false
+      - name: Require a fresh grant for the exact merged tree and both artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -S -B .github/release/pypi.py authorize
+      - name: Download the immutable wheel artifact without extracting it
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run }}
+          artifact-ids: ${{ inputs.wheel_artifact }}
+          path: ${{ runner.temp }}/pypi-wheel
+          merge-multiple: true
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download the immutable sdist artifact without extracting it
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run }}
+          artifact-ids: ${{ inputs.sdist_artifact }}
+          path: ${{ runner.temp }}/pypi-sdist
+          merge-multiple: true
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Recheck authorization and stage only missing approved files
+        id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -S -B .github/release/pypi.py stage
+      - name: Publish with PyPI Trusted Publishing and attestations
+        if: steps.stage.outputs.pending == 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: pypi-dist/
+          verify-metadata: true
+          skip-existing: false
+          attestations: true
+      - name: Verify the public downloads and PyPI publication records
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        run: python3 -I -S -B .github/release/pypi.py reconcile
