@@ -1,0 +1,140 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AVATCADO_PYTHON_REVISION: ${{ vars.AVATCADO_PYTHON_REVISION }}
+
+jobs:
+  framework:
+    name: Django ${{ matrix.django }} on Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { django: "5.2", python: "3.10" }
+          - { django: "5.2", python: "3.11" }
+          - { django: "5.2", python: "3.12" }
+          - { django: "5.2", python: "3.13" }
+          - { django: "5.2", python: "3.14" }
+          - { django: "6.0", python: "3.12" }
+          - { django: "6.0", python: "3.13" }
+          - { django: "6.0", python: "3.14" }
+          - { django: "6.1", python: "3.12" }
+          - { django: "6.1", python: "3.13" }
+          - { django: "6.1", python: "3.14" }
+          - { django: "6.1", python: "3.15" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install --upgrade pip build hatchling "httpx>=0.27,<1"
+      - name: Run source tests against the pinned SDK
+        env:
+          SERIES: ${{ matrix.django }}
+        run: python -m scripts.verify --django "$SERIES" --development
+      - name: Resolve release dependencies and test both distributions
+        env:
+          SERIES: ${{ matrix.django }}
+        run: python -m scripts.verify --django "$SERIES" --output "$RUNNER_TEMP/dist"
+      - name: Identify the verified wheel distribution
+        if: matrix.django == '6.1' && matrix.python == '3.13'
+        id: wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=("$RUNNER_TEMP"/dist/*.whl)
+          [[ ${#files[@]} == 1 && -f "${files[0]}" && ! -L "${files[0]}" ]]
+          file="${files[0]}"
+          name=$(basename "$file")
+          [[ "$name" =~ ^avatcado_django-[a-z0-9.-]+$ ]]
+          echo "file=$name" >> "$GITHUB_OUTPUT"
+          echo "digest=$(sha256sum "$file" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.django == '6.1' && matrix.python == '3.13'
+        with:
+          name: candidate-${{ github.sha }}-${{ steps.wheel.outputs.digest }}-${{ steps.wheel.outputs.file }}
+          path: ${{ runner.temp }}/dist/${{ steps.wheel.outputs.file }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Identify the verified sdist distribution
+        if: matrix.django == '6.1' && matrix.python == '3.13'
+        id: sdist
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=("$RUNNER_TEMP"/dist/*.tar.gz)
+          [[ ${#files[@]} == 1 && -f "${files[0]}" && ! -L "${files[0]}" ]]
+          file="${files[0]}"
+          name=$(basename "$file")
+          [[ "$name" =~ ^avatcado_django-[a-z0-9.-]+$ ]]
+          echo "file=$name" >> "$GITHUB_OUTPUT"
+          echo "digest=$(sha256sum "$file" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.django == '6.1' && matrix.python == '3.13'
+        with:
+          name: candidate-${{ github.sha }}-${{ steps.sdist.outputs.digest }}-${{ steps.sdist.outputs.file }}
+          path: ${{ runner.temp }}/dist/${{ steps.sdist.outputs.file }}
+          if-no-files-found: error
+          retention-days: 7
+
+  quality:
+    name: Quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --upgrade pip build hatchling "httpx>=0.27,<1" "Django==6.1.*" django-stubs ruff mypy coverage twine
+      - name: Install only the reviewed SDK
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from scripts.sdk import prepare
+          import subprocess, sys, tempfile
+          with tempfile.TemporaryDirectory() as work:
+              wheel, digest = prepare(Path(work) / "sdk", development=True)
+              subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", "--no-deps", str(wheel)], check=True)
+              subprocess.run([sys.executable, "-I", "scripts/sdk.py", str(wheel), digest, "--development"], check=True)
+          PY
+      - run: ruff format --check .
+      - run: ruff check .
+      - run: mypy src examples scripts
+      - run: PYTHONPATH=src python -m coverage run -m django test tests --settings=tests.settings
+      - run: python -m coverage report
+      - run: python -m build --no-isolation
+      - run: python -m twine check --strict dist/*
+      - name: Check documentation examples offline
+        env:
+          DJANGO_SETTINGS_MODULE: tests.settings
+          PYTHONPATH: src
+        run: |
+          python - <<'PY'
+          import ast
+          import re
+          from pathlib import Path
+          import django
+          django.setup()
+          snippets = re.findall(r"```python\n(.+?)\n```", Path("README.md").read_text(), re.DOTALL)
+          if len(snippets) < 8:
+              raise SystemExit("Required documentation examples are missing")
+          for body in snippets:
+              ast.parse(body)
+          for example in (snippets[0], snippets[-1]):
+              exec(example, {})
+          PY
