@@ -116,6 +116,42 @@ class DecisionTests(SimpleTestCase):
             with self.assertRaises(RegistrationReviewRequired):
                 EORINumberField(registered=True, cache=False).clean("el 123")
 
+    def test_requester_requires_a_fresh_result_unless_cache_is_explicit(self):
+        number = "DE111111111"
+        requester = "NL111111111B01"
+        for valid in (True, False):
+            for cache in (None, False, True):
+                query = {"vat_number": number, "requester_vat_number": requester}
+                if cache is not None:
+                    query["cache"] = "true" if cache else "false"
+                with self.subTest(valid=valid, cache=cache), fake_avatcado() as http:
+                    http.respond(
+                        "GET",
+                        "/v1/validate",
+                        query=query,
+                        json=answer(
+                            valid=valid, cached=True, source_status="cached", cached_at=DATE
+                        ),
+                    )
+                    field = VATNumberField(
+                        registered=True, requester_vat_number=requester, cache=cache
+                    )
+                    if cache is not True:
+                        with self.assertRaises(RegistrationReviewRequired):
+                            field.clean(number)
+                    elif valid:
+                        self.assertEqual(field.clean(number), number)
+                    else:
+                        with self.assertRaises(ValidationError) as caught:
+                            field.clean(number)
+                        self.assertEqual(caught.exception.code, "unregistered_vat")
+
+    def test_requester_accepts_live_and_no_requester_accepts_cached_by_default(self):
+        with config(answer()):
+            RegisteredVAT(requester_vat_number="NL111111111B01")("DE111111111")
+        with config(answer(cached=True, source_status="cached", cached_at=DATE)):
+            RegisteredVAT()("DE111111111")
+
     def test_requester_numbers_cannot_be_persisted_by_migration_serialization(self):
         number = "NL111111111B01"
         with self.assertRaises(ValueError) as caught:
