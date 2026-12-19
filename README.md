@@ -4,11 +4,11 @@
 
 [![CI](https://github.com/avatcado/avatcado-django/actions/workflows/ci.yml/badge.svg)](https://github.com/avatcado/avatcado-django/actions/workflows/ci.yml)
 ![Django](https://img.shields.io/badge/Django-5.2%20%7C%206.0%20%7C%206.1-0c4b33)
-[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-green)](https://github.com/avatcado/avatcado-django/blob/main/LICENSE)
 
 Validate VAT, GST and EORI formats locally in Django models and forms. Ask a registry for a registration check only when your workflow needs it. Use the same [Python SDK](https://github.com/avatcado/avatcado-python) settings from synchronous code and async views.
 
-**Release status** · The first PyPI release is in preparation. This integration requires the Python SDK 0.8 series or a later compatible 0.x release. See [local setup](CONTRIBUTING.md) to evaluate a checkout with a reviewed SDK build. Once both distributions are available, install with `python -m pip install avatcado-django`.
+Install from your application's virtual environment with `python -m pip install avatcado-django`. The integration requires the Python SDK 0.8 series or a later compatible 0.x release. For development, see [local setup](https://github.com/avatcado/avatcado-django/blob/main/CONTRIBUTING.md).
 
 | Django | Supported Python versions |
 | --- | --- |
@@ -192,6 +192,6 @@ with fake_avatcado() as http:
 
 The explicit `fake_avatcado()` context lets you test both registered and unregistered branches offline. A configured test key outside this context raises `RegistrationSimulated` for a completed synthetic check. The queue works for synchronous and asynchronous clients created in its context. Unexpected requests and unused replies fail locally. Nested contexts restore their parent on exit. Use `http.respond()` for exact query matching when passing requester or cache flags. Supply matching identifiers, a timestamp with a time zone and complete registry and cache metadata. Simulate an outage with `http.error(503, "upstream_unavailable")`.
 
-After development setup run `PYTHONPATH=src python examples/checkout.py`. The [example](examples/checkout.py) sends synthetic POST requests through Django's request handling and demonstrates six outcomes without contacting any authority.
+After development setup run `PYTHONPATH=src python examples/checkout.py`. The [example](https://github.com/avatcado/avatcado-django/blob/main/examples/checkout.py) sends synthetic POST requests through Django's request handling and demonstrates six outcomes without contacting any authority.
 
-See [contributing and compatibility](CONTRIBUTING.md), [changes](CHANGELOG.md) and [security reporting](SECURITY.md).
+See [contributing and compatibility](https://github.com/avatcado/avatcado-django/blob/main/CONTRIBUTING.md), [changes](https://github.com/avatcado/avatcado-django/blob/main/CHANGELOG.md) and [security reporting](https://github.com/avatcado/avatcado-django/blob/main/SECURITY.md).
