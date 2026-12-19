@@ -1,5 +1,7 @@
 # Avatcado for Django
 
+<img src="https://www.avatcado.com/logo-512.png" width="64" height="64" alt="" />
+
 [![CI](https://github.com/avatcado/avatcado-django/actions/workflows/ci.yml/badge.svg)](https://github.com/avatcado/avatcado-django/actions/workflows/ci.yml)
 ![Django](https://img.shields.io/badge/Django-5.2%20%7C%206.0%20%7C%206.1-0c4b33)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
