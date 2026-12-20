@@ -103,7 +103,7 @@ class CheckoutForm(forms.Form):
 
 The registration step runs only after the field's local checks pass. Each populated field with `registered=True` can make a synchronous API request. Use it at submission time and protect the endpoint with rate limits. When other form fields must be valid first, submit the local form and call `RegisteredVAT()` or `RegisteredEORI()` only after the complete form passes.
 
-`VATNumberField` accepts `requester_vat_number`, `cache` and `fallback` in registration mode. Providing a requester normally disables both cache and fallback. Omit a flag to preserve the API default. Explicit `True` and `False` pass through unchanged. Supply requester numbers at runtime on a form or direct validator call. Django migrations cannot serialize a `RegisteredVAT` instance that contains a requester number.
+`VATNumberField` accepts `requester_vat_number`, `cache` and `fallback` in registration mode. Providing a requester disables cache and fallback by default. If a cached answer arrives for a requester without explicit `cache=True`, the validator raises `RegistrationReviewRequired` for either result. Omit a flag to preserve the API default. Explicit `True` and `False` pass through unchanged. Supply requester numbers at runtime on a form or direct validator call. Django migrations cannot serialize a `RegisteredVAT` instance that contains a requester number.
 
 | Outcome | Django behavior |
 | --- | --- |

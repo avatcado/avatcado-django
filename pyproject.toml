@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "avatcado-django"
-version = "0.1.0"
+version = "0.1.1"
 description = "Django forms, validators and testing tools for Avatcado VAT, GST and EORI checks"
 readme = "README.md"
 license = "MIT"

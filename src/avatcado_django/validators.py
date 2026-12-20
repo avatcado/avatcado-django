@@ -144,7 +144,9 @@ class RegisteredVAT:
             raise ValidationError(
                 _("Check the VAT or GST number format."), code="invalid_vat_format"
             ) from None
-        if not _confirmed(result, number, mode, self.cache):
+        # Preserve omitted flags on the wire and check freshness against the API default.
+        allow_cached = self.cache if self.cache is not None else not self.requester_vat_number
+        if not _confirmed(result, number, mode, allow_cached):
             raise ValidationError(
                 _("This VAT or GST number is not registered."), code="unregistered_vat"
             )
