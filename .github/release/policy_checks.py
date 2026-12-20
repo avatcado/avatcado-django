@@ -2,15 +2,21 @@
 
 import base64
 import hashlib
+import http.client
 import io
 import json
 import runpy
+import signal
+import socket
+import ssl
+import sys
 import tarfile
 import tempfile
 import unittest
 import zipfile
 from copy import deepcopy
 from datetime import datetime, timezone
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -20,8 +26,10 @@ policy = SimpleNamespace(**runpy.run_path(str(HERE / "pypi.py")))
 REPO = "avatcado/avatcado-django"
 ID = 1503272960
 OWNER = 295582348
-COMMIT, HEAD, BASE, TESTED, TREE = (digit * 40 for digit in "eabcd")
-VERSION = "0.1.0"
+COMMIT, HEAD, TESTED, TREE = (digit * 40 for digit in "eacd")
+BASE = "e262e1e08cfabc759e619d1c367c7c9bcd8070ec"
+BASE_TREE = "d578729ca2701478a62ca78f56bc40b3ae3da70e"
+VERSION = "0.1.1"
 PREFIX = "avatcado_django-" + VERSION
 FILES = {"wheel": PREFIX + "-py3-none-any.whl", "sdist": PREFIX + ".tar.gz"}
 NOW = datetime(2026, 12, 19, 13, 0, tzinfo=timezone.utc)
@@ -67,7 +75,7 @@ def with_record(wheel):
 
 def packages():
     metadata = (
-        "Metadata-Version: 2.5\nName: avatcado-django\nVersion: 0.1.0\n"
+        "Metadata-Version: 2.5\nName: avatcado-django\nVersion: 0.1.1\n"
         "Author: Remco de Jongh\nRequires-Python: >=3.10\nLicense-Expression: MIT\n"
         "Requires-Dist: avatcado<1,>=0.8.0\n"
         "Requires-Dist: django<6.2,>=5.2.8; python_version < '3.15'\n"
@@ -95,7 +103,19 @@ def packages():
             "LICENSE": b"MIT",
             "pyproject.toml": b"[project]",
             "README.md": b"Example\n",
-            "CHANGELOG.md": b"# Changelog\n\n## Unreleased\n\n## 0.1.0\n\nRelease\n",
+            "CHANGELOG.md": (
+                b"# Changelog\n\n## Unreleased\n\n## 0.1.1\n\nRelease\n\n## 0.1.0\n\n"
+                b"Initial Django integration with local and explicit remote VAT, GST and "
+                b"EORI checks, migration-serializable validators, form fields, "
+                b"configurable synchronous and asynchronous clients, scoped testing fakes "
+                b"and an offline checkout example.\n\n"
+                b"Registration validators distinguish simulated checks and require "
+                b"consistent identifiers, registry and cache evidence. Catch "
+                b"`RegistrationSimulated` before `RegistrationReviewRequired` to handle a "
+                b"test key separately. Explicit offline fakes still support both business "
+                b"branches. Fields honor Django error message overrides. Pass requester "
+                b"numbers at runtime to keep them out of model migrations.\n"
+            ),
         }
     )
     return with_record(wheel), {PREFIX + "/" + path: body for path, body in source.items()}
@@ -162,22 +182,38 @@ class Fixture(unittest.TestCase):
             "description": "pypi " + policy.grant(self.release),
             "created_at": "2026-12-19T12:59:30Z",
         }
+        signed = {"verified": True, "reason": "valid"}
         self.github = {
+            "git/commits/" + BASE: {
+                "sha": BASE,
+                "tree": {"sha": BASE_TREE},
+                "verification": signed.copy(),
+            },
+            "git/commits/" + HEAD: {
+                "sha": HEAD,
+                "tree": {"sha": TREE},
+                "parents": [{"sha": BASE}],
+                "verification": signed.copy(),
+            },
             "commits/main": {
                 "sha": COMMIT,
                 "parents": [{"sha": BASE}],
-                "commit": {"tree": {"sha": TREE}},
+                "commit": {"tree": {"sha": TREE}, "verification": signed.copy()},
             },
             "pulls/6": {
                 "base": {"ref": "main", "repo": repo},
                 "head": {"sha": HEAD, "repo": repo},
                 "number": 6,
+                "commits": 1,
+                "user": {"id": 26486846, "type": "User"},
+                "merged_by": {"id": 371108637, "type": "Bot"},
                 "merged": True,
                 "merge_commit_sha": COMMIT,
             },
             "actions/runs/37": {
                 "id": 37,
                 "event": "pull_request",
+                "workflow_id": 460386766,
                 "run_attempt": 1,
                 "head_sha": HEAD,
                 "head_repository": repo,
@@ -218,11 +254,11 @@ class Fixture(unittest.TestCase):
             }
 
     def publication(self, *present):
-        if not present:
-            return {SIMPLE: None, policy.PROJECT: None}
+        # No real distributions are checked into the sparse publisher checkout.
+        history = {}
         index = {
             "name": "avatcado-django",
-            "versions": [],
+            "versions": ["0.1.0"],
             "files": [],
             "project-status": {"status": "active"},
             "meta": {"api-version": "1.4"},
@@ -230,13 +266,17 @@ class Fixture(unittest.TestCase):
         records = {SIMPLE: index}
         if present:
             index["versions"].append(VERSION)
-        for kind in present:
-            filename = FILES[kind]
-            blob = self.data[kind]
+        for kind, version in (
+            ("wheel", "0.1.0"),
+            ("sdist", "0.1.0"),
+            *((kind, VERSION) for kind in present),
+        ):
+            filename = FILES[kind].replace(VERSION, version)
+            blob = self.data[kind] if version == VERSION else filename.encode()
             digest = sha(blob)
             url = "https://files.pythonhosted.org/packages/ab/cd/" + "a" * 60 + "/" + filename
             provenance = (
-                f"https://pypi.org/integrity/avatcado-django/{VERSION}/{filename}/provenance"
+                f"https://pypi.org/integrity/avatcado-django/{version}/{filename}/provenance"
             )
             index["files"].append(
                 {
@@ -274,6 +314,11 @@ class Fixture(unittest.TestCase):
                     }
                 ],
             }
+            if version == "0.1.0":
+                history[filename] = (url, digest, sha(json.dumps(records[provenance]).encode()))
+        patcher = patch.dict(policy.PREVIOUS, history, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         return records
 
     @staticmethod
@@ -295,7 +340,7 @@ class Authorization(Fixture):
         release = dict(self.release, wheel_digest="a" * 64, sdist_digest="b" * 64)
         self.assertEqual(
             policy.grant(release),
-            "38d50b204e7a57fc74a694ccbc76c534733ad46e691919e11b3c17e66c18d1d9",
+            "981f4ee74fd21595c0d2d727b68ee27398cf5d70fcfb653fc32f35c4f0458664",
         )
         self.assertEqual(self.authorize(), self.outer)
         for key in self.release:
@@ -334,6 +379,9 @@ class Authorization(Fixture):
             {"wheel_digest": self.release["sdist_digest"]},
             {"sdist_artifact": "01"},
             {"unknown": "test"},
+            {"version": "0.1.0"},
+            {"version": "0.1.2"},
+            {"version": "0.1.1rc1"},
             {"version": "0.1.0rc1"},
             {"version": "0.1.00"},
             {"commit": "z" * 40},
@@ -347,6 +395,17 @@ class Authorization(Fixture):
     def test_rejects_wrong_repository_ci_merge_artifact_and_grant(self):
         for endpoint, path, value in (
             ("commits/main", "sha", HEAD),
+            ("commits/main", "commit.verification.verified", False),
+            ("commits/main", "parents", [{"sha": TESTED}]),
+            ("git/commits/" + BASE, "tree.sha", TREE),
+            ("git/commits/" + BASE, "verification.reason", "unsigned"),
+            ("git/commits/" + HEAD, "verification.verified", False),
+            ("git/commits/" + HEAD, "parents", [{"sha": TESTED}]),
+            ("git/commits/" + HEAD, "tree.sha", BASE_TREE),
+            ("pulls/6", "commits", 2),
+            ("pulls/6", "user.id", 99),
+            ("pulls/6", "merged_by.id", 99),
+            ("actions/runs/37", "workflow_id", 99),
             ("commits/main", "commit.tree.sha", BASE),
             ("commits/main", "parents", [{"sha": BASE}, {"sha": TESTED}]),
             ("pulls/6", "number", 7),
@@ -393,10 +452,17 @@ class Authorization(Fixture):
         with self.assertRaises(policy.Rejected):
             self.authorize()
 
-    def test_two_parent_main_and_explicit_ci_association(self):
-        self.github["commits/main"]["parents"].append({"sha": HEAD})
-        self.github["actions/runs/37"]["pull_requests"] = [{"number": 6, "head": {"sha": HEAD}}]
+    def test_only_a_signed_squash_and_unambiguous_ci_association(self):
+        links = [{"number": 6, "head": {"sha": HEAD}}]
+        self.github["actions/runs/37"]["pull_requests"] = links
         self.assertEqual(self.authorize(), self.outer)
+        links.append(links[0])
+        with self.assertRaises(policy.Rejected):
+            self.authorize()
+        links.clear()
+        self.github["commits/main"]["parents"].append({"sha": HEAD})
+        with self.assertRaises(policy.Rejected):
+            self.authorize()
 
     def test_latest_grant_pinned_case_revocation_and_hour_boundary(self):
         for change in (
@@ -457,7 +523,7 @@ class Packages(Fixture):
         metadata = self.wheel[info]
         for wrong in (
             metadata.replace(b"Name: avatcado-django", b"Name: another"),
-            metadata.replace(b"Version: 0.1.0", b"Version: 0.1.1"),
+            metadata.replace(b"Version: 0.1.1", b"Version: 0.1.0"),
             metadata.replace(b"License-Expression: MIT", b"License-Expression: Other"),
             metadata.replace(b"avatcado-django", b"other-python"),
             b"Name: avatcado-django\n" + metadata,
@@ -478,9 +544,13 @@ class Packages(Fixture):
             with self.assertRaises(policy.Rejected):
                 policy.inspect_packages(self.release, {**self.data, **data})
 
-    def test_first_release_copy_sdk_requirement_and_record_are_checked(self):
+    def test_patch_copy_sdk_requirement_and_record_are_checked(self):
         for name, old, new in (
             ("CHANGELOG.md", b"0.1.0", b"Unreleased"),
+            ("CHANGELOG.md", b"0.1.1", b"0.1.2"),
+            ("CHANGELOG.md", b"Initial Django", b"Changed Django"),
+            ("CHANGELOG.md", b"Release", b""),
+            ("CHANGELOG.md", b"Release", b"Notes\n\n## 0.1.0"),
             ("CHANGELOG.md", b"Unreleased", b"Unreleased\n\n- Pending fix"),
             ("CHANGELOG.md", b"Release\n", b"Candidate for publishing\n"),
             ("CHANGELOG.md", b"Release\n", b"Release pending\n"),
@@ -511,7 +581,13 @@ class Packages(Fixture):
 
 
 class Registry(Fixture):
-    def test_only_both_missing_project_endpoints_establish_first_use(self):
+    def test_original_pins_and_missing_project_are_never_optional(self):
+        self.assertEqual(
+            sha(json.dumps(policy.PREVIOUS, sort_keys=True).encode()),
+            "2aa2f8331d96cd623b12f740a75379d4e4fcaeb29c51782c6c436c98ee8fd414",
+        )
+        with self.assertRaises(policy.Rejected):
+            self.state({SIMPLE: None, policy.PROJECT: None})
         for result in (b"{}", b"null", b""):
             with self.assertRaises((ValueError, KeyError, TypeError, policy.Rejected)):
                 self.state({SIMPLE: result, policy.PROJECT: None})
@@ -529,6 +605,35 @@ class Registry(Fixture):
             response.status = 429
             with self.assertRaises(OSError):
                 policy.get_bytes(SIMPLE)
+
+    def test_history_is_verified_before_the_first_new_upload_and_during_recovery(self):
+        for present in ((), ("wheel",), ("sdist",), ("wheel", "sdist")):
+            for index in (0, 1):
+                for change in (
+                    {"yanked": True},
+                    {"hashes": {"sha256": "0" * 64}},
+                    {"size": True},
+                    {"provenance": "https://wrong.invalid"},
+                    {"url": "https://wrong.invalid"},
+                ):
+                    records = self.publication(*present)
+                    records[SIMPLE]["files"][index].update(change)
+                    with self.subTest(present=present, change=change):
+                        with self.assertRaises(policy.Rejected):
+                            self.state(records)
+                for field in ("url", "provenance"):
+                    records = self.publication(*present)
+                    key = records[SIMPLE]["files"][index][field]
+                    records[key] = self.registry(records)(key) + b" "
+                    with self.assertRaises(policy.Rejected):
+                        self.state(records)
+                records = self.publication(*present)
+                removed = records[SIMPLE]["files"].pop(index)
+                with self.assertRaises(policy.Rejected):
+                    self.state(records)
+                records[SIMPLE]["files"].extend([removed, removed])
+                with self.assertRaises(policy.Rejected):
+                    self.state(records)
 
     def test_no_other_project_history_is_accepted(self):
         records = self.publication("wheel")
@@ -597,6 +702,12 @@ class Registry(Fixture):
         for wrong in (
             statement(FILES["sdist"], self.release["wheel_digest"]),
             statement(FILES["wheel"], "0" * 64),
+            {**statement(FILES["wheel"], self.release["wheel_digest"]), "predicate": {}},
+            {
+                key: value
+                for key, value in statement(FILES["wheel"], self.release["wheel_digest"]).items()
+                if key != "predicate"
+            },
             {"_type": "another"},
         ):
             records = self.publication("wheel")
@@ -605,6 +716,193 @@ class Registry(Fixture):
             proof["envelope"]["statement"] = encode(wrong)
             with self.assertRaises(policy.Rejected):
                 self.state(records)
+
+
+class Readback(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.elapsed = 0
+        self.waits = []
+        self.complete = self.publication("wheel", "sdist")
+        self.ready = self.registry(self.complete)
+
+    def delay(self, seconds):
+        self.waits.append(seconds)
+        self.elapsed += seconds
+
+    def poll(self, read, delay=None):
+        policy.reconcile(self.release, read, delay or self.delay, clock=lambda: self.elapsed)
+
+    def test_partial_snapshots_must_converge_without_combining_or_staging_files(self):
+        current = None
+
+        def read(url):
+            nonlocal current
+            if url == SIMPLE:
+                if self.elapsed < 60:
+                    return None
+                kind = "wheel" if self.elapsed < 120 else "sdist"
+                current = (
+                    self.registry(self.publication(kind)) if self.elapsed < 180 else self.ready
+                )
+            return current(url)
+
+        self.poll(read)
+        self.assertEqual(self.waits, [10] * 18)
+        self.assertFalse((self.root / "pypi-dist").exists())
+        self.assertFalse(self.output.read_text())
+
+    def test_http_lag_retries_only_anonymous_gets_and_honors_both_retry_after_forms(self):
+        first = self.complete[SIMPLE]["files"][0]
+        replies = [
+            (SIMPLE, 404, []),
+            (first["url"], 404, []),
+            (first["provenance"], 404, []),
+            (SIMPLE, 408, []),
+            (SIMPLE, 429, ["55"]),
+            (SIMPLE, 503, ["Sat, 19 Dec 2026 13:02:30 GMT"]),
+        ]
+        with patch("http.client.HTTPSConnection") as connector, patch("time.time") as wall:
+            wall.side_effect = lambda: NOW.timestamp() + self.elapsed
+            conn = connector.return_value
+            response = conn.getresponse.return_value
+
+            def request(method, path, *, headers):
+                self.assertEqual(method, "GET")
+                self.assertNotIn("authorization", {name.lower() for name in headers})
+                url = "https://" + connector.call_args.args[0] + path
+                response.headers = Message()
+                response.status = 200
+                response.read.return_value = self.ready(url)
+                if replies and url == replies[0][0]:
+                    _, response.status, values = replies.pop(0)
+                    for value in values:
+                        response.headers["Retry-After"] = value
+
+            conn.request.side_effect = request
+            self.poll(policy.get_bytes)
+            self.assertFalse(replies)
+            self.assertEqual(self.waits, [10, 10, 10, 10, 55, 55])
+            self.assertEqual(conn.close.call_count, connector.call_count)
+
+    def test_backoff_cannot_be_ignored_or_exceed_the_budget(self):
+        with patch("http.client.HTTPSConnection") as connector:
+            response = connector.return_value.getresponse.return_value
+            response.status = 429
+            for values in (["480"], ["99999"], ["-1"], ["soon"], ["1", "3"]):
+                with self.subTest(values=values):
+                    response.headers = Message()
+                    for value in values:
+                        response.headers["Retry-After"] = value
+                    with self.assertRaises(policy.Rejected):
+                        self.poll(policy.get_bytes)
+                    self.assertFalse(self.waits)
+            self.assertEqual(connector.call_count, 5)
+
+    def test_bad_evidence_fails_before_backoff_even_if_another_file_is_unavailable(self):
+        for change in (
+            {"hashes": {"sha256": "0" * 64}},
+            {"yanked": True},
+            {"provenance": "https://other.invalid/proof"},
+            {"size": True},
+        ):
+            records = deepcopy(self.complete)
+            records[SIMPLE]["files"][-1].update(change)
+
+            def read(url):
+                if url != SIMPLE:
+                    raise TimeoutError()
+                return self.registry(records)(url)
+
+            with self.subTest(change=change), self.assertRaises(policy.Rejected):
+                self.poll(read)
+            self.assertFalse(self.waits)
+
+    def test_untrusted_or_invalid_answers_are_terminal(self):
+        file = self.complete[SIMPLE]["files"][0]
+        for url in (SIMPLE, file["url"], file["provenance"]):
+            with self.subTest(url=url), self.assertRaises((ValueError, policy.Rejected)):
+                self.poll(self.registry({**self.complete, url: b"bad"}))
+        for error in (
+            ssl.SSLError(),
+            http.client.BadStatusLine("bogus"),
+            PermissionError(),
+            socket.gaierror(socket.EAI_NONAME, "unknown host"),
+        ):
+            with self.subTest(error=type(error)), self.assertRaises(type(error)):
+                self.poll(lambda _: (_ for _ in ()).throw(error))
+        with patch("http.client.HTTPSConnection") as connector:
+            for status in (301, 401, 403, 410, 600):
+                connector.return_value.getresponse.return_value.status = status
+                with self.subTest(status=status), self.assertRaises(policy.Rejected):
+                    self.poll(policy.get_bytes)
+        self.assertFalse(self.waits)
+
+    def test_temporary_reads_recover_but_cannot_poll_forever(self):
+        errors = [
+            TimeoutError(),
+            ConnectionResetError(),
+            http.client.IncompleteRead(b""),
+            socket.gaierror(socket.EAI_AGAIN, "temporary resolver error"),
+        ]
+
+        def read(url):
+            if errors:
+                raise errors.pop()
+            return self.ready(url)
+
+        self.poll(read)
+        self.assertEqual(self.waits, [10, 10, 10, 10])
+        self.elapsed = 0
+        self.waits.clear()
+        with self.assertRaises(policy.Unconfirmed):
+            self.poll(lambda _: None)
+        self.assertEqual(self.waits, [10] * 47)
+        self.assertEqual(self.elapsed, 470)
+
+    def test_slow_sleep_or_read_prevents_further_gets_and_late_success(self):
+        reads = []
+
+        def oversleep(_):
+            self.elapsed = 480
+
+        with self.assertRaises(policy.Unconfirmed):
+            self.poll(lambda url: reads.append(url), oversleep)
+        self.assertEqual(reads, [SIMPLE])
+        self.elapsed = 0
+        last = self.complete[SIMPLE]["files"][-1]["provenance"]
+
+        def late(url):
+            if url == last:
+                self.elapsed = 481
+            return self.ready(url)
+
+        with self.assertRaises(policy.Unconfirmed):
+            self.poll(late)
+        self.assertFalse(self.waits)
+
+    def test_socket_timeout_shrinks_and_process_deadline_interrupts_a_stalled_read(self):
+        previous = signal.getsignal(signal.SIGALRM)
+        with patch("http.client.HTTPSConnection") as connector, patch("signal.setitimer") as timer:
+            response = connector.return_value.getresponse.return_value
+            response.status = 200
+
+            def stalled(_):
+                if self.elapsed == 0:
+                    self.elapsed = 478
+                    return self.ready(SIMPLE)
+                signal.getsignal(signal.SIGALRM)(signal.SIGALRM, None)
+
+            response.read.side_effect = stalled
+            with self.assertRaises(policy.Unconfirmed):
+                self.poll(policy.get_bytes)
+            self.assertEqual([c.kwargs["timeout"] for c in connector.call_args_list], [15, 2])
+            self.assertEqual(
+                [c.args for c in timer.call_args_list],
+                [(signal.ITIMER_REAL, 480), (signal.ITIMER_REAL, 0)],
+            )
+            self.assertIs(signal.getsignal(signal.SIGALRM), previous)
+            self.assertEqual(connector.return_value.close.call_count, 2)
 
 
 class Dispatch(Fixture):
@@ -628,6 +926,59 @@ class Dispatch(Fixture):
     def test_inspection_is_offline_from_the_publisher_and_never_stages(self):
         self.run_step("authorize", {}, self.env)
         self.run_step("inspect", self.publication(), self.env)
+        self.assertFalse((self.root / "pypi-dist").exists())
+        self.assertFalse(self.output.read_text())
+
+    def test_reconcile_cannot_stage_or_upload_even_after_a_lost_response(self):
+        reads = 0
+        complete = self.registry(self.publication("wheel", "sdist"))
+
+        def read(url):
+            nonlocal reads
+            if url == SIMPLE:
+                reads += 1
+                if reads < 10:
+                    raise TimeoutError()
+            return complete(url)
+
+        self.github.clear()
+        with patch("time.sleep") as delay:
+            self.run_step("reconcile", {}, read=read)
+        self.assertEqual(delay.call_count, 9)
+        self.assertFalse((self.root / "pypi-dist").exists())
+        self.assertFalse(self.output.read_text())
+
+    def test_cli_reports_incomplete_reads_and_invalid_bytes_without_echoing_secrets(self):
+        for expired in (False, True):
+            with (
+                self.subTest(expired=expired),
+                patch.dict("os.environ", self.publisher(), clear=True),
+                patch.object(sys, "argv", ["pypi.py", "reconcile"]),
+                patch("http.client.HTTPSConnection") as connector,
+                patch("time.sleep"),
+                patch("sys.stdout", new_callable=io.StringIO) as stdout,
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                conn = connector.return_value
+                response = conn.getresponse.return_value
+                response.status = 404 if expired else 200
+                response.headers = Message()
+                response.read.return_value = b"untrusted response text"
+                with self.assertRaises(SystemExit) as stopped:
+                    runpy.run_path(str(HERE / "pypi.py"), run_name="__main__")
+                message = str(stopped.exception)
+                self.assertEqual("Do not repeat the upload" in message, expired)
+                self.assertNotIn("untrusted", message)
+                self.assertNotIn("synthetic", message)
+                self.assertEqual(stdout.getvalue() + stderr.getvalue(), "")
+                self.assertEqual(connector.call_count, 48 if expired else 1)
+                self.assertTrue(all(c.args[0] == "GET" for c in conn.request.call_args_list))
+
+    def test_prior_file_loss_cannot_authorize_staging(self):
+        records = self.publication()
+        records[SIMPLE]["files"].pop()
+        with self.assertRaises(policy.Rejected):
+            self.run_step("stage", records)
         self.assertFalse((self.root / "pypi-dist").exists())
         self.assertFalse(self.output.read_text())
 
